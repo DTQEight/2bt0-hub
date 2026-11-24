@@ -826,7 +826,8 @@ function buildGroupCard(g) {
     ? `<img class="pc-img" src="${escapeHtml(g.image)}" alt="${escapeHtml(title)}"
              loading="lazy" referrerpolicy="no-referrer">`
     : `<div class="pc-noimg">${escapeHtml(title)}</div>`;
-  const meta = [g.years, `${fmtNum(g.versions)} 个版本`].filter(Boolean).join(" · ");
+  const versionText = Number(g.versions) > 0 ? `${fmtNum(g.versions)} 个版本` : "暂无磁力";
+  const meta = [g.years, versionText].filter(Boolean).join(" · ");
 
   li.innerHTML = `
     <div class="pc-poster">

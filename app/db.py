@@ -973,6 +973,75 @@ _GROUP_SORT_EXPR = {
 _SORTS_NEEDING_MOVIES = {"score", "years", "votes"}
 
 
+def _query_tv_groups(page: int, keyword: str, page_size: int, sort: str,
+                     filters: dict | None, person: str):
+    conds, params = ["v.video_type = '2'"], []
+    if person:
+        conds.append("v.idcode IN (SELECT movie_id FROM movie_people WHERE name = ?)")
+        params.append(person)
+    mconds, mparams = [], []
+    for key, value in (filters or {}).items():
+        if not value:
+            continue
+        cond = _filter_cond(key, value)
+        if cond:
+            mconds.append(cond[0])
+            mparams += cond[1]
+    if mconds:
+        conds.append("v.idcode IN (SELECT idcode FROM movies WHERE "
+                     + " AND ".join(mconds) + ")")
+        params += mparams
+    with _db() as conn:
+        if keyword:
+            compact = re.sub(r'\s+', '', keyword)
+            if compact != "电视剧":
+                rowids, movie_ids = _fts_lookup(conn, keyword)
+                fts_conds, fts_params = [], []
+                if keyword.isdigit():
+                    fts_conds.append("v.idcode = ?")
+                    fts_params.append(keyword)
+                if rowids:
+                    c, p = _safe_in(conn, "m.id", rowids)
+                    fts_conds.append(c)
+                    fts_params.extend(p)
+                if movie_ids:
+                    c, p = _safe_in(conn, "v.idcode", movie_ids)
+                    fts_conds.append(c)
+                    fts_params.extend(p)
+                if fts_conds:
+                    conds.append("(" + " OR ".join(fts_conds) + ")")
+                    params.extend(fts_params)
+                else:
+                    conds.append("0")
+        where = " AND ".join(conds)
+        sort = sort if sort in _GROUP_SORT_EXPR else "last"
+        group_sql = (f"SELECT v.idcode AS movie_id, MAX(v.title) AS movie_title,"
+                     f" COUNT(m.id) AS versions, MAX(m.id) AS last_id,"
+                     f" COALESCE(MAX(m.published_at), substr(v.fetched_at, 1, 10)) AS last_pub"
+                     f" FROM movies v LEFT JOIN magnets m"
+                     f" ON m.movie_id = v.idcode AND m.category = '电视剧'"
+                     f" WHERE {where} GROUP BY v.idcode")
+        fields = ("g.movie_id, COALESCE(NULLIF(m.title, ''), g.movie_title) AS title,"
+                  " g.versions, m.image, m.poster_path, m.years, m.doub_score")
+        total = conn.execute(f"SELECT COUNT(*) FROM ({group_sql})", params).fetchone()[0]
+        if sort in _SORTS_NEEDING_MOVIES:
+            rows = conn.execute(
+                f"""SELECT {fields} FROM ({group_sql}) g
+                    LEFT JOIN movies m ON m.idcode = g.movie_id
+                    ORDER BY {_GROUP_SORT_EXPR[sort]} DESC, g.last_id DESC
+                    LIMIT ? OFFSET ?""",
+                [*params, page_size, (page - 1) * page_size]).fetchall()
+        else:
+            rows = conn.execute(
+                f"""SELECT {fields} FROM (
+                        {group_sql}
+                        ORDER BY {_GROUP_SORT_EXPR[sort]} DESC, last_id DESC
+                        LIMIT ? OFFSET ?) g
+                    LEFT JOIN movies m ON m.idcode = g.movie_id""",
+                [*params, page_size, (page - 1) * page_size]).fetchall()
+    return rows, total
+
+
 # ---- 筛选条（分类参考主站 2bt0.com 影片库筛选，去掉「仅显示网盘资源」）----
 
 # 五组标签及先后顺序，与站点 getVideoTypeList 的 t1~t5 一致
@@ -1059,6 +1128,8 @@ def query_groups(page: int = 1, keyword: str = "", category: str = "",
     keyword 除片名/种子名/影片 id 外，还匹配影片的原名、别名、导演、主演。
     返回 (rows, total_groups)。
     """
+    if category == "电视剧":
+        return _query_tv_groups(page, keyword, page_size, sort, filters, person)
     conds, params = ["movie_id > ''"], []
     if category:
         conds.append("category = ?")
@@ -1164,15 +1235,20 @@ def filter_options(category: str = "") -> dict:
         return hit[1]
 
     counters: dict[str, dict[str, int]] = {key: {} for key, _, _ in FILTER_GROUPS}
-    # 只统计被种子引用过的影片，避免把没有磁力的影片算进选项
-    sql = ("SELECT v.category, v.area, v.years, v.definition, v.tags FROM movies v"
-           " WHERE v.idcode IN (SELECT DISTINCT movie_id FROM magnets"
-           "                    WHERE movie_id > ''")
-    params: list = []
-    if category:
-        sql += " AND category = ?"
-        params.append(category)
-    sql += ")"
+    if category == "电视剧":
+        sql = ("SELECT v.category, v.area, v.years, v.definition, v.tags"
+               " FROM movies v WHERE v.video_type = '2'")
+        params: list = []
+    else:
+        # 电影仍只统计被种子引用过的影片；电视剧允许无磁力详情参与筛选。
+        sql = ("SELECT v.category, v.area, v.years, v.definition, v.tags FROM movies v"
+               " WHERE v.idcode IN (SELECT DISTINCT movie_id FROM magnets"
+               "                    WHERE movie_id > ''")
+        params = []
+        if category:
+            sql += " AND category = ?"
+            params.append(category)
+        sql += ")"
     with _db() as conn:
         for row in conn.execute(sql, params):
             for term in _split_terms(row["category"]):
