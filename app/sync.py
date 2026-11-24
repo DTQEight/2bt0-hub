@@ -397,9 +397,13 @@ class SyncManager:
                 f"【2bt0 {head}】{label}",
                 f"模式：{MODE_LABELS.get(mode, mode)}",
                 f"进度：第 {self.state['page']} 页",
-                f"本轮新增：{session_new} 条"
-                + (f"（本段 {new_total} 条）" if session_new != max(0, new_total) else ""),
+                f"本轮新增磁力：{session_new} 条"
+                + (f"（本段 {new_total} 条磁力）" if session_new != max(0, new_total) else ""),
             ]
+            if self.state["section"] == 1:
+                lines.append("磁力来源：115 论坛库优先")
+            else:
+                lines.append("磁力来源：主站接口")
             if still_failed:
                 lines.append(f"失败页：{len(still_failed)} 页（再跑一次增量可补）")
             lines.append(f"耗时：{dur}")

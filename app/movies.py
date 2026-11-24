@@ -114,6 +114,7 @@ class MovieDetailManager:
         return detail
 
     def _run(self, pending: list[str]) -> None:
+        started = time.monotonic()
         err_streak = 0
         failed_ids: list[str] = []  # 详情失败的影片 id，跑完统一补抓一轮
         # 详情成功但海报没存下来的 id：主循环和失败补抓都可能记入，
@@ -218,6 +219,39 @@ class MovieDetailManager:
                 self.state["message"] = msg
                 logger.info("影片详情拉取完成：共 %d 部，失败 %d 部，海报仍缺 %d 张",
                             self.state["done"], self.state["failed"], poster_missing)
+            self._notify_wecom(started, poster_missing, aborted)
+
+    def _notify_wecom(self, started: float, poster_missing: int,
+                      aborted: str) -> None:
+        if self.state["done"] <= 0:
+            return
+        try:
+            import wecom
+            if not wecom.is_configured():
+                return
+            if self._stop.is_set():
+                head = "影片详情已停止"
+            elif aborted:
+                head = "影片详情中断"
+            else:
+                head = "影片详情完成"
+            secs = int(time.monotonic() - started)
+            dur = f"{secs // 60} 分 {secs % 60} 秒" if secs >= 60 else f"{secs} 秒"
+            done = self.state["done"]
+            failed = self.state["failed"]
+            lines = [
+                f"【2bt0 {head}】{SECTIONS.get(self.state['section'], '全部板块')}",
+                f"本次拉取：{done} 部",
+                f"成功：{max(0, done - failed)} 部",
+                f"失败：{failed} 部",
+                f"海报缺失：{poster_missing} 张",
+                f"耗时：{dur}",
+            ]
+            if self.state.get("message"):
+                lines.append(f"说明：{self.state['message']}")
+            wecom.send_text("\n".join(lines))
+        except Exception:
+            logger.exception("企微影片详情结果推送失败（不影响详情任务）")
 
 
 movie_detail_manager = MovieDetailManager()
