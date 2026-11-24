@@ -370,7 +370,7 @@ def fetch_list(section: int, page: int) -> list[Item]:
 
     同月起匿名请求一律被拒（「请登录并开通VIP」），电影的磁力改为优先
     从 115transfer 论坛库按发布名前缀匹配（见 db.forum_magnet_for_title），
-    配了登录 Token 才回退站点接口；电视剧维持原逻辑。
+    配了登录 Token 才回退站点接口；电视剧暂不调用磁力接口，只同步列表和详情。
     """
     data = api_get("getTList", {"sc": section, "page": page})
     rows = data.get("list") or []
@@ -391,16 +391,14 @@ def fetch_list(section: int, page: int) -> list[Item]:
         if not magnet.startswith("magnet:"):
             if forum_lookup and raw_title:
                 magnet = forum_lookup(raw_title)
-            if not magnet and (section != 1 or _LOGIN_TOKEN):
+            if not magnet and section == 1 and _LOGIN_TOKEN:
                 try:
                     magnet = magnet_by_view(str(r.get("id") or ""))
                 except ViewGateRequired:
                     raise
                 except SourceError:
-                    if section != 1:
-                        raise
                     magnet = ""  # 电影：站点拒绝就跳过这条，不影响整页
-        if not magnet:
+        if not magnet and section == 1:
             continue
         items.append(Item(
             id=str(r.get("id") or ""),

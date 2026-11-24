@@ -25,7 +25,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 from db import (_hash_of, blank_movie_id_count, clear_sync_progress,
-                forum_magnet_for_title,
+                ensure_movie_refs, forum_magnet_for_title,
                 get_sync_done, get_sync_progress, get_stats,
                 magnet_map_for_entries, set_sync_done, set_sync_progress,
                 upsert_items)
@@ -212,8 +212,9 @@ class SyncManager:
         label = SECTIONS[section]
         early_stopped = False
         natural_end = False  # 仅当确认抓到板块真正末页时为 True（防误标"已完成"）
-        new_total = 0        # 本段入库的新条数（过验证码会分成多段）
+        new_total = 0        # 本段入库的新磁力条数（过验证码会分成多段）
         repaired_total = 0   # 本次补全 movie_id 的条数（旧字段解析遗留的空值）
+        detail_total = 0     # 本次新登记、待拉详情的影片数
         failed_pages: list[int] = []  # 主循环中抓取失败的页，结束后补抓
         still_failed: list[int] = []  # 补抓一轮后仍失败的页（写进结束消息）
         try:
@@ -260,9 +261,10 @@ class SyncManager:
                                 break
                             continue
                         empty_streak = 0
-                        new_count, repaired = self._save(section, p, rows, mode)
+                        new_count, repaired, detail_new = self._save(section, p, rows, mode)
                         new_total += max(0, new_count)
                         repaired_total += repaired
+                        detail_total += detail_new
                         # 增量模式：连续 EARLY_STOP_PAGES 页既无新资源、也没有
                         # 待修复的 movie_id → 已追平。待修复页也算进展，否则
                         # 站点改字段后增量会在第 10 页就收工，后面的空值永远补不上
@@ -271,7 +273,7 @@ class SyncManager:
                                 # 入库失败不是"这页没有新资源"，不能计入提前
                                 # 结束的连续计数，否则连续失败十页会误报"已是最新"
                                 continue
-                            if new_count > 0 or repaired >= REPAIR_MIN_BLANK:
+                            if new_count > 0 or repaired >= REPAIR_MIN_BLANK or detail_new > 0:
                                 known_streak = 0
                             else:
                                 known_streak += 1
@@ -328,15 +330,18 @@ class SyncManager:
                 logger.info("同步停止：%s，已完成到第 %d 页，可断点续抓",
                             label, self.state["page"])
             elif early_stopped:
-                bits = [f"本轮新增 {session_total} 条"] if session_total else []
+                bits = [f"本轮新增 {session_total} 条磁力"] if session_total else []
                 if repaired_total:
                     bits.append(f"补全影片关联 {repaired_total} 条")
+                if detail_total:
+                    bits.append(f"新登记 {detail_total} 部待拉详情")
                 self.state["message"] = ("已是最新：" + "，".join(bits)) if bits \
                     else "已是最新，无新增资源"
-                logger.info("%s 增量更新完成：本轮新增 %d 条（本段 %d 条）、"
-                            "补全影片关联 %d 条，连续 %d 页无进展，提前结束",
+                logger.info("%s 增量更新完成：本轮新增 %d 条磁力（本段 %d 条）、"
+                            "补全影片关联 %d 条、新登记待拉详情 %d 部，"
+                            "连续 %d 页无进展，提前结束",
                             label, session_total, new_total, repaired_total,
-                            EARLY_STOP_PAGES)
+                            detail_total, EARLY_STOP_PAGES)
             elif natural_end:
                 # 确认抓到板块真正末页：标记完成并清除断点，下次运行自动转增量更新
                 set_sync_done("bt0", section)
@@ -403,7 +408,7 @@ class SyncManager:
             if self.state["section"] == 1:
                 lines.append("磁力来源：115 论坛库优先")
             else:
-                lines.append("磁力来源：主站接口")
+                lines.append("磁力接口：留空（仅同步详情）")
             if still_failed:
                 lines.append(f"失败页：{len(still_failed)} 页（再跑一次增量可补）")
             lines.append(f"耗时：{dur}")
@@ -460,9 +465,17 @@ class SyncManager:
         threading.Thread(target=work, name="wecom-gate", daemon=True).start()
 
     def _save(self, sc: int, page: int, rows: list[dict], mode: str,
-              write_progress: bool = True) -> tuple[int, int]:
-        """入库一页，返回 (本页新增条数, 补全影片关联条数)；新增为 -1 表示入库失败"""
+              write_progress: bool = True) -> tuple[int, int, int]:
+        """入库一页，返回 (新增磁力, 补全关联, 新登记待拉详情)；新增为 -1 表示失败"""
         label = SECTIONS[sc]
+        detail_new = 0
+        if sc == 2:
+            try:
+                detail_new = ensure_movie_refs([movie_ref(r) for r in rows], "2")
+            except Exception as exc:
+                self.state["message"] = f"第 {page} 页电视剧详情登记失败: {exc}"
+                logger.exception("%s 第 %d 页电视剧详情登记失败", label, page)
+                return -1, 0, 0
         # 站点列表不再带磁力，每行要单独请求一次（50 次/验证码），
         # 已入库的直接复用库里的磁力，额度全留给新资源。
         # 按「标题 + 详情页」匹配：同名不同版本（全库 1.4 万个标题有多条磁力）
@@ -474,9 +487,9 @@ class SyncManager:
         items = []
         # 电影：站点 2026-11 中旬起匿名取不到磁力（「请登录并开通VIP」），
         # 改从 115transfer 论坛库按发布名前缀匹配；配了登录 Token 才回退站点
-        # 接口。电视剧维持原逻辑（列表接口仍可取）。
+        # 接口。电视剧暂不调用磁力接口，列表和详情独立同步。
         use_forum = sc == 1
-        api_ok = (not use_forum) or bool(get_access_token())
+        api_ok = use_forum and bool(get_access_token())
         api_blocked = False  # 站点拒绝一次后本次运行不再逐条空耗请求
         missing = 0
         try:
@@ -533,7 +546,7 @@ class SyncManager:
         except Exception as exc:
             self.state["message"] = f"第 {page} 页入库失败: {exc}"
             logger.exception("%s 第 %d 页入库失败", label, page)
-            return -1, 0
+            return -1, 0, detail_new
         self.state["page"] = page
         self.state["fetched"] += len(rows)
         self._samples.append((time.monotonic(), page))  # 速度采样
@@ -546,11 +559,15 @@ class SyncManager:
             # 增量模式逐页打印：页数少，而且用户需要看到"确实过了这一页"，
             # 否则 4 并发一次性拉完后只在第 10/20 页各打一行，看起来像跳页
             extra = f"，新增 {new_count}" if mode == "update" else ""
-            if missing:
+            if sc == 2:
+                extra += f"，新登记待拉详情 {detail_new} 部"
+                if missing:
+                    extra += f"，{missing} 条磁力接口留空"
+            elif missing:
                 extra += f"，{missing} 条无磁力来源（论坛未收录且未配站点 Token）"
             logger.info("%s 第 %d 页完成，本次已抓 %d 条%s", label, page,
                         self.state["fetched"], extra)
-        return new_count, repaired
+        return new_count, repaired, detail_new
 
 
 sync_manager = SyncManager()

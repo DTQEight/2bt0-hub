@@ -860,18 +860,51 @@ def upsert_movies(rows: list[dict]) -> int:
     return len(values)
 
 
-def pending_movie_ids(category: str = "") -> list[str]:
-    """种子里出现过、但详情没拉过（或版本过旧需重拉）的影片 id。
+def ensure_movie_refs(rows, video_type: str) -> int:
+    """把列表里发现的影片先登记为待拉详情，允许暂时没有磁力。"""
+    refs = {}
+    for row in rows:
+        movie_id = str(row.get("movie_id") or "").strip()
+        if movie_id.isdigit():
+            refs[movie_id] = str(row.get("movie_title") or "").strip()
+    if not refs:
+        return 0
+    with _LOCK:
+        with _db() as conn:
+            ids = list(refs)
+            ph = ",".join("?" * len(ids))
+            existing = {r[0] for r in conn.execute(
+                f"SELECT idcode FROM movies WHERE idcode IN ({ph})", ids)}
+            conn.executemany(
+                """INSERT INTO movies (idcode, title, video_type, detail_ver, fetched_at)
+                   VALUES (?, ?, ?, 0, '')
+                   ON CONFLICT(idcode) DO UPDATE SET
+                       title=CASE WHEN movies.title='' THEN excluded.title ELSE movies.title END,
+                       video_type=CASE WHEN movies.video_type='' THEN excluded.video_type ELSE movies.video_type END
+                   WHERE movies.detail_ver < ?""",
+                [(mid, refs[mid], video_type, DETAIL_VER) for mid in ids],
+            )
+    return len(set(ids) - existing)
 
-    category 非空时只取该分类（电影/电视剧）的影片，用于按板块分开拉详情。
-    """
-    sql = ("SELECT DISTINCT m.movie_id FROM magnets m"
-           " LEFT JOIN movies v ON v.idcode = m.movie_id"
-           " WHERE m.movie_id != '' AND (v.idcode IS NULL OR v.detail_ver < ?)")
+
+def pending_movie_ids(category: str = "") -> list[str]:
+    """列表里出现过、但详情没拉过（或版本过旧需重拉）的影片 id。"""
     params: list = [DETAIL_VER]
     if category:
-        sql += " AND m.category = ?"
-        params.append(category)
+        video_type = {"电影": "1", "电视剧": "2"}.get(category, "")
+        sql = ("SELECT idcode FROM movies WHERE detail_ver < ? AND video_type = ?"
+               " UNION SELECT DISTINCT m.movie_id FROM magnets m"
+               " LEFT JOIN movies v ON v.idcode = m.movie_id"
+               " WHERE m.movie_id != '' AND m.category = ?"
+               " AND (v.idcode IS NULL OR v.detail_ver < ?)")
+        params.extend([video_type, category, DETAIL_VER])
+    else:
+        sql = ("SELECT idcode FROM movies WHERE detail_ver < ?"
+               " UNION SELECT DISTINCT m.movie_id FROM magnets m"
+               " LEFT JOIN movies v ON v.idcode = m.movie_id"
+               " WHERE m.movie_id != ''"
+               " AND (v.idcode IS NULL OR v.detail_ver < ?)")
+        params.append(DETAIL_VER)
     with _db() as conn:
         rows = conn.execute(sql, params).fetchall()
     return [r[0] for r in rows]
@@ -888,7 +921,7 @@ _movie_stats_cache: dict = {}  # category(或 "" 表示全部) → (monotonic, d
 
 
 def movie_stats(category: str = "") -> dict:
-    """影片维度统计：种子里涉及的去重影片数、已入库详情数、待拉取数（15s 缓存）。
+    """影片维度统计：列表或种子里涉及的去重影片数、已入库详情数、待拉取数（15s 缓存）。
 
     category 非空时只统计该分类（电影/电视剧），供板块卡片分别显示详情进度。
     """
@@ -896,26 +929,22 @@ def movie_stats(category: str = "") -> dict:
     hit = _movie_stats_cache.get(category)
     if hit is not None and now - hit[0] < _STATS_TTL:
         return hit[1]
-    # 待拉取 = 没拉过，或拉过的详情版本过旧（缺 tags/definition）需重拉
-    stale = f"(v.idcode IS NULL OR v.detail_ver < {DETAIL_VER})"
     if category:
-        wanted_sql = ("SELECT COUNT(DISTINCT movie_id) FROM magnets"
-                      " WHERE movie_id > '' AND category = ?")
-        wanted_params: list = [category]
-        pending_sql = ("SELECT COUNT(DISTINCT m.movie_id) FROM magnets m"
-                       " LEFT JOIN movies v ON v.idcode = m.movie_id"
-                       f" WHERE m.movie_id > '' AND m.category = ? AND {stale}")
-        pending_params: list = [category]
+        video_type = {"电影": "1", "电视剧": "2"}.get(category, "")
+        ids_sql = ("SELECT movie_id AS id FROM magnets"
+                   " WHERE movie_id > '' AND category = ?"
+                   " UNION SELECT idcode AS id FROM movies WHERE video_type = ?")
+        params: list = [category, video_type]
     else:
-        wanted_sql = "SELECT COUNT(DISTINCT movie_id) FROM magnets WHERE movie_id > ''"
-        wanted_params = []
-        pending_sql = ("SELECT COUNT(DISTINCT m.movie_id) FROM magnets m"
-                       " LEFT JOIN movies v ON v.idcode = m.movie_id"
-                       f" WHERE m.movie_id > '' AND {stale}")
-        pending_params = []
+        ids_sql = ("SELECT movie_id AS id FROM magnets WHERE movie_id > ''"
+                   " UNION SELECT idcode AS id FROM movies")
+        params = []
+    sql = (f"WITH ids AS ({ids_sql})"
+           " SELECT COUNT(*), COALESCE(SUM(CASE WHEN v.idcode IS NULL"
+           f" OR v.detail_ver < {DETAIL_VER} THEN 1 ELSE 0 END), 0)"
+           " FROM ids LEFT JOIN movies v ON v.idcode = ids.id")
     with _db() as conn:
-        wanted = conn.execute(wanted_sql, wanted_params).fetchone()[0]
-        pending = conn.execute(pending_sql, pending_params).fetchone()[0]
+        wanted, pending = conn.execute(sql, params).fetchone()
     # 待拉取的必然也在 wanted 里，相减即已入库，省一次全表 COUNT
     result = {"fetched": wanted - pending, "wanted": wanted, "pending": pending}
     _movie_stats_cache[category] = (now, result)
