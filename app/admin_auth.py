@@ -35,11 +35,10 @@ COOKIE_NAME = "admin_token"
 SESSION_TTL = 12 * 3600  # 12 小时
 PBKDF2_ROUNDS = 200_000
 
-# 只有登录后才能访问的接口前缀。注意 /api/apikey 不在此列：
-# 网页读列表接口要先用它换密钥，放进来会导致登录页自己打不开列表。
+# 只有登录后才能访问的接口前缀。
 ADMIN_PREFIXES = (
     "/api/admin", "/api/sync", "/api/movies", "/api/logs", "/api/schedule",
-    "/api/bt0cookie", "/api/wecom", "/api/115",
+    "/api/apikey", "/api/bt0cookie", "/api/wecom", "/api/115",
 )
 # 登录前后都必须能访问的接口（否则没法登录）
 PUBLIC_ADMIN_PATHS = {"/api/admin/login", "/api/admin/session"}

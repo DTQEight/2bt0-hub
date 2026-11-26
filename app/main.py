@@ -392,9 +392,10 @@ async def movie_version_qualities(idcode: str) -> dict:
 # ---- 对外 API：按影片取磁力（需 API 密钥）----
 
 @app.get("/api/apikey")
-async def apikey_view(request: Request) -> dict:
-    """查看调用 /api/magnets 用的密钥（仅局域网/本机可读）。"""
-    return api_key_for_admin(request)
+async def apikey_view(request: Request) -> JSONResponse:
+    """登录后查看调用 /api/magnets 用的密钥。"""
+    return JSONResponse(api_key_for_admin(request),
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/magnets", dependencies=[Depends(require_api_key)])

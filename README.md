@@ -164,8 +164,8 @@ app/
 ## API
 
 查询类 `/api/*` 需要 API 密钥；同步、日志、115、企微等控制类接口需要后台登录
-Cookie。`/api/health`、`/api/apikey`、`/api/docs`、`/api/openapi.json` 豁免 API 密钥。
-调用方在请求头带 `X-API-Key: <密钥>`；网页端由前端自动补上，无需手动填。
+Cookie。`/api/health`、`/api/docs`、`/api/openapi.json` 豁免 API 密钥；`/api/apikey`
+本身需要后台登录。调用方在请求头带 `X-API-Key: <密钥>`；网页登录后自动补上。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -176,7 +176,7 @@ Cookie。`/api/health`、`/api/apikey`、`/api/docs`、`/api/openapi.json` 豁�
 | GET | `/api/movie/{idcode}` | 影片详情 |
 | GET | `/api/movie/{idcode}/versions/qualities` | 该影片各画质桶的版本数（详情页磁力筛选条；只返回有货的桶） |
 | GET | `/api/magnets` | 取磁力：按 `movie_id` 或 `info_hash`，可带 `quality`、`limit`、`offset`、`format`，详见下节 |
-| GET | `/api/apikey` | 查看密钥（无需密钥，但**仅局域网/本机**可读） |
+| GET | `/api/apikey` | 查看密钥（需要后台登录，响应禁止缓存） |
 | GET / POST | `/api/bt0cookie` | 2bt0 WAF 验证 Cookie：GET 掩码展示当前生效值与来源，POST 保存（存 settings 表）并立即生效，无需重启 |
 | POST | `/api/bt0cookie/renew` | 在容器内自动获取新的 WAF Cookie（清空旧值请求站点、从 JS 挑战页取带当前出口 IP 的 token，验证通过后落库；失败回滚） |
 | POST | `/api/bt0cookie/test` | 用当前（或传入的）Cookie 真实请求一次列表接口，返回条数/耗时/样例 |
@@ -204,12 +204,12 @@ Cookie。`/api/health`、`/api/apikey`、`/api/docs`、`/api/openapi.json` 豁�
 
 密钥从哪来（三种方式，同一个值）：
 1. 网页「同步」页最底部「对外 API」卡片，可一键复制；
-2. `GET /api/apikey`（仅局域网/本机可读，公网访问返回 403）；
-3. 容器首次启动时日志里打印一次：`docker logs resource-hub | grep "API 密钥"`。
+2. 登录后台后访问 `GET /api/apikey`。
 
-> 网页端靠 `/api/apikey` 自动取密钥，所以**网页只适合在局域网/本机打开**。
-> 若哪天把服务挂到公网反向代理后面，`/api/apikey` 会 403，网页将无法加载数据
-> （API 本身仍可用，脚本带密钥即可）。
+密钥不会写入启动日志，也不要放进公开仓库或前端源码。
+
+> 网页端必须先登录后台，再通过 `/api/apikey` 自动取得查询密钥。未登录访问
+> 任何列表页都会先显示登录卡片；外部脚本仍使用 `X-API-Key` 调用查询接口。
 
 ### 取磁力（最常用）
 

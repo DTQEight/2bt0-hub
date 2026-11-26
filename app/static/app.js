@@ -24,12 +24,11 @@ const state = {
 };
 
 // ---- 全站鉴权：网页自己也带 API 密钥 ----
-// 后端对所有 /api/* 校验 X-API-Key（健康检查与查看密钥除外）。网页不豁免，
-// 所以在最前面包一层 fetch：凡是同源 /api/ 请求自动补上密钥。
-// 密钥从 /api/apikey 取（仅局域网/本机可读），只取一次并缓存；取不到时原样发请求，
-// 由各调用方按 401 处理（页面会显示"加载失败：缺少 API 密钥…"）。
+// 查询类 /api/* 需要 X-API-Key；Key 只能登录后从 /api/apikey 获取。
+// 网页先完成后台登录，再自动取 Key 并缓存；退出登录时清空缓存。
 let apiKeyPromise = null;
 function apiKey() {
+  if (!state.admin) return "";
   if (!apiKeyPromise) {
     apiKeyPromise = fetch("/api/apikey")
       .then((r) => (r.ok ? r.json() : null))
@@ -70,6 +69,7 @@ window.fetch = async (input, init = {}) => {
       && !url.startsWith("/api/admin/login")) {
     state.admin = false;
     state.adminUser = "";
+    apiKeyPromise = null;
     el["admin-user-name"].textContent = "";
     if (isAdminTab(state.tab)) activateTab();
     showToast("登录已失效，请重新登录");
@@ -205,13 +205,13 @@ function activateTab() {
     btn.classList.toggle("active", btn.dataset.tab === tab);
   }
   const isList = ["movie", "tv", "local"].includes(tab);
-  // 后台管理：未登录时三个后台 Tab 隐藏，只显示登录卡片
-  const needLogin = isAdminTab(tab) && !state.admin;
+  // 查询接口也需要先登录取得 API Key，因此所有页面统一先显示登录卡片。
+  const needLogin = !state.admin;
   for (const btn of el.tabs.querySelectorAll(".admin-tab")) {
     btn.hidden = !state.admin;
   }
-  el["search-form"].hidden = !isList; // 搜索栏嵌在顶栏，列表页才显示
-  el["list-view"].hidden = !isList;
+  el["search-form"].hidden = !isList || !state.admin; // 登录后才显示搜索和列表
+  el["list-view"].hidden = !isList || !state.admin;
   el["admin-login-view"].hidden = !needLogin;
   el["admin-bar"].hidden = !(isAdminTab(tab) && state.admin);
   el["sync-view"].hidden = needLogin || tab !== "sync";
@@ -1326,7 +1326,7 @@ async function saveSchedule(patch) {
 }
 
 // ---- 对外 API 密钥（「同步」页展示，供调用 /api/magnets 取磁力）----
-// 只显示局域网/本机可读；公网访问会 403，此时只提示"仅局域网可见"。
+// 仅登录后可查看。
 async function loadApiKey() {
   const box = el["api-card"];
   if (!box) return;
@@ -1341,7 +1341,7 @@ async function loadApiKey() {
   if (data.error) {
     box.innerHTML = `<div class="panel api-panel">
         <h3>对外 API</h3>
-        <p class="api-hint">密钥仅在局域网内可查看：${escapeHtml(data.error)}</p>
+        <p class="api-hint">请先登录后台管理：${escapeHtml(data.error)}</p>
       </div>`;
     return;
   }
@@ -2158,7 +2158,8 @@ async function adminLogin(e) {
     el["admin-pass-input"].value = "";
     renderAdminLogin("");
     await loadAdminSession();
-    activateTab(); // 登录成功后把当前后台 Tab 的内容渲染出来
+    apiKeyPromise = null;
+    activateTab(); // 登录成功后重新取 Key 并渲染当前页面
     showToast("已进入后台管理");
   } catch (err) {
     renderAdminLogin(err.message);
@@ -2173,11 +2174,12 @@ async function adminLogout() {
   } catch { /* 会话在内存里，退不出去也不影响本地状态重置 */ }
   state.admin = false;
   state.adminUser = "";
+  apiKeyPromise = null;
   el["admin-user-name"].textContent = "";
   stopSyncPolling();
   stopLogPolling();
   showToast("已退出后台管理");
-  switchTab("movie"); // 后台 Tab 随之隐藏
+  switchTab("sync"); // 退出后重新显示登录卡片
 }
 
 async function adminChangePassword(e) {
@@ -2259,8 +2261,9 @@ el["admin-user-toggle"].addEventListener("click", () => {
 setFilterCollapsed(window.matchMedia("(max-width: 720px)").matches);
 
 (async () => {
-  await loadAdminSession(); // 先确认登录态，后台 Tab 才能正确显隐
-  switchTab("movie", false); // 初始渲染不压历史：第一次按「返回」离开本站才是对的
-  refreshSyncUI(false); // 驱动顶栏同步徽标
+  await loadAdminSession(); // 先确认登录态，未登录时先显示登录卡片
+  apiKeyPromise = null;
+  switchTab(state.admin ? "movie" : "sync", false);
+  if (state.admin) refreshSyncUI(false);
   history.replaceState({ rh: snapshotState() }, ""); // 给当前历史条目挂上初始状态
 })();
