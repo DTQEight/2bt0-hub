@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS resource_refs (
 _INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_magnets_id ON magnets(id);
 CREATE INDEX IF NOT EXISTS idx_magnets_category ON magnets(category);
+CREATE INDEX IF NOT EXISTS idx_magnets_detail_url ON magnets(detail_url);
 CREATE INDEX IF NOT EXISTS idx_magnets_last_seen ON magnets(last_seen_at);
 -- published_at：同步增量时按日期捞「已入库的标题」，避免为老资源重复
 -- 消耗站点匿名查看额度（2026-11 起每取一条磁力算一次，50 次/验证码）
@@ -585,10 +586,8 @@ def refs_for_forum_matching() -> list[dict]:
                       COALESCE(v.title, '') AS movie_title
                  FROM resource_refs r
                  LEFT JOIN movies v ON v.idcode = r.movie_id
-                WHERE r.section = 1
-                  AND NOT EXISTS (
-                      SELECT 1 FROM magnets m
-                       WHERE m.category = '电影' AND m.detail_url = r.detail_url)
+                 LEFT JOIN magnets m ON m.detail_url = r.detail_url AND m.category = '电影'
+                WHERE r.section = 1 AND m.id IS NULL
                 ORDER BY r.first_seen_at""").fetchall()
     return [dict(r) for r in rows]
 
