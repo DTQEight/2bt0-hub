@@ -137,6 +137,18 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS resource_refs (
+    section INTEGER NOT NULL,
+    seed_id TEXT NOT NULL,
+    movie_id TEXT NOT NULL,
+    release_title TEXT NOT NULL,
+    detail_url TEXT DEFAULT '',
+    size TEXT DEFAULT '',
+    published_at TEXT DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY (section, seed_id)
+);
 """
 
 # 索引单独建：idx_magnets_movie_group 依赖 movie_id 列，必须在旧库补列之后执行
@@ -163,6 +175,9 @@ DROP INDEX IF EXISTS idx_magnets_cat_movie;  -- 已被上面更宽的索引取�
 CREATE INDEX IF NOT EXISTS idx_people_name ON movie_people(name);
 -- 论坛磁力按发布名前缀匹配（norm 列自带 NOCASE，LIKE '前缀%' 可走索引）
 CREATE INDEX IF NOT EXISTS idx_forum_norm ON forum_magnets(norm);
+CREATE INDEX IF NOT EXISTS idx_refs_section_movie ON resource_refs(section, movie_id);
+CREATE INDEX IF NOT EXISTS idx_refs_title ON resource_refs(release_title);
+CREATE INDEX IF NOT EXISTS idx_refs_detail_url ON resource_refs(detail_url);
 -- 索引用途说明：
 --   id               → 无分类过滤时分页"定位本页首行"（覆盖索引，只扫约 10MB；否则深页要全表扫约 300MB）
 --   category         → get_stats() 的 GROUP BY category，以及本地库按分类筛选后分页定位本页首行
@@ -249,6 +264,9 @@ def init_db() -> None:
             if "detail_ver" not in vcols:
                 conn.execute("ALTER TABLE movies ADD COLUMN detail_ver INTEGER DEFAULT 0")
             conn.executescript(_INDEXES)
+            if not conn.execute("SELECT COUNT(*) FROM resource_refs").fetchone()[0]:
+                filled_refs = _backfill_refs_with_conn(conn)
+                logger.info("资源引用表首次建立，从历史磁力回填 %d 条", filled_refs)
             # 演职人员表首次出现时，用 movies 里现成的三条字符串回填一次
             # （数据都在库里，不必重新请求站点；只在空表时跑，一次性的）
             if not conn.execute("SELECT COUNT(*) FROM movie_people").fetchone()[0]:
@@ -471,6 +489,108 @@ def upsert_items(source: str, items) -> int:
                 rows,
             )
     return len({h for h in hashes if h not in existing})
+
+
+def upsert_refs(section: int, rows) -> int:
+    """保存主站资源引用；磁力可有可无，返回本次新引用数。"""
+    now_dt = datetime.now()
+    now = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    values = []
+    for row in rows:
+        seed_id = str(row.get("seed_id") or "").strip()
+        if not seed_id:
+            continue
+        values.append((
+            section, seed_id,
+            str(row.get("movie_id") or "").strip(),
+            str(row.get("release_title") or "").strip(),
+            str(row.get("detail_url") or "").strip(),
+            str(row.get("size") or "").strip(),
+            _norm_published_at(row.get("published_at"), now_dt),
+            now, now,
+        ))
+    if not values:
+        return 0
+    with _LOCK:
+        with _db() as conn:
+            keys = [(v[0], v[1]) for v in values]
+            existing = set()
+            for i in range(0, len(keys), 500):
+                chunk = keys[i:i + 500]
+                ph = ",".join("(?, ?)" for _ in chunk)
+                params = [x for pair in chunk for x in pair]
+                existing.update(tuple(r) for r in conn.execute(
+                    f"SELECT section, seed_id FROM resource_refs WHERE (section, seed_id) IN ({ph})",
+                    params).fetchall())
+            conn.executemany(
+                """INSERT INTO resource_refs
+                       (section, seed_id, movie_id, release_title, detail_url, size,
+                        published_at, first_seen_at, last_seen_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(section, seed_id) DO UPDATE SET
+                       movie_id=CASE WHEN excluded.movie_id!='' THEN excluded.movie_id ELSE resource_refs.movie_id END,
+                       release_title=CASE WHEN excluded.release_title!='' THEN excluded.release_title ELSE resource_refs.release_title END,
+                       detail_url=CASE WHEN excluded.detail_url!='' THEN excluded.detail_url ELSE resource_refs.detail_url END,
+                       size=CASE WHEN excluded.size!='' THEN excluded.size ELSE resource_refs.size END,
+                       published_at=CASE WHEN resource_refs.published_at!='' THEN resource_refs.published_at ELSE excluded.published_at END,
+                       last_seen_at=excluded.last_seen_at""",
+                values,
+            )
+    return len({(v[0], v[1]) for v in values} - existing)
+
+
+def _backfill_refs_with_conn(conn) -> int:
+    total = 0
+    batch = []
+    cur = conn.execute(
+        "SELECT category, detail_url, title, size, published_at, movie_id,"
+        " first_seen_at, last_seen_at, info_hash FROM magnets")
+    for row in cur:
+        section = {"电影": 1, "电视剧": 2}.get(row["category"])
+        if not section:
+            continue
+        match = re.search(r"/tr/(\d+)\.html", row["detail_url"] or "")
+        seed_id = match.group(1) if match else "legacy:" + row["info_hash"]
+        batch.append((
+            section, seed_id, row["movie_id"] or "", row["title"] or "",
+            row["detail_url"] or "", row["size"] or "", row["published_at"] or "",
+            row["first_seen_at"], row["last_seen_at"],
+        ))
+        if len(batch) >= 5000:
+            conn.executemany(
+                "INSERT OR IGNORE INTO resource_refs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                batch)
+            total += len(batch)
+            batch.clear()
+    if batch:
+        conn.executemany(
+            "INSERT OR IGNORE INTO resource_refs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            batch)
+        total += len(batch)
+    return total
+
+
+def backfill_refs_from_magnets() -> int:
+    """从历史磁力补建主站资源引用，供后续 115 匹配使用。"""
+    with _db() as conn:
+        return _backfill_refs_with_conn(conn)
+
+
+def refs_for_forum_matching() -> list[dict]:
+    """返回尚未有磁力的电影资源引用，供 115 论坛库匹配。"""
+    with _db() as conn:
+        rows = conn.execute(
+            """SELECT r.seed_id, r.movie_id, r.release_title, r.detail_url,
+                      r.size, r.published_at, r.first_seen_at,
+                      COALESCE(v.title, '') AS movie_title
+                 FROM resource_refs r
+                 LEFT JOIN movies v ON v.idcode = r.movie_id
+                WHERE r.section = 1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM magnets m
+                       WHERE m.category = '电影' AND m.detail_url = r.detail_url)
+                ORDER BY r.first_seen_at""").fetchall()
+    return [dict(r) for r in rows]
 
 
 def magnet_map_for_entries(entries, category: str = "") -> tuple[dict, dict]:
@@ -973,9 +1093,10 @@ _GROUP_SORT_EXPR = {
 _SORTS_NEEDING_MOVIES = {"score", "years", "votes"}
 
 
-def _query_tv_groups(page: int, keyword: str, page_size: int, sort: str,
-                     filters: dict | None, person: str):
-    conds, params = ["v.video_type = '2'"], []
+def _query_detail_groups(category: str, video_type: str, page: int, keyword: str,
+                         page_size: int, sort: str, filters: dict | None,
+                         person: str):
+    conds, params = ["v.video_type = ?"], [video_type]
     if person:
         conds.append("v.idcode IN (SELECT movie_id FROM movie_people WHERE name = ?)")
         params.append(person)
@@ -994,7 +1115,7 @@ def _query_tv_groups(page: int, keyword: str, page_size: int, sort: str,
     with _db() as conn:
         if keyword:
             compact = re.sub(r'\s+', '', keyword)
-            if compact != "电视剧":
+            if compact != category:
                 rowids, movie_ids = _fts_lookup(conn, keyword)
                 fts_conds, fts_params = [], []
                 if keyword.isdigit():
@@ -1019,18 +1140,19 @@ def _query_tv_groups(page: int, keyword: str, page_size: int, sort: str,
                      f" COUNT(m.id) AS versions, MAX(m.id) AS last_id,"
                      f" COALESCE(MAX(m.published_at), substr(v.fetched_at, 1, 10)) AS last_pub"
                      f" FROM movies v LEFT JOIN magnets m"
-                     f" ON m.movie_id = v.idcode AND m.category = '电视剧'"
+                     " ON m.movie_id = v.idcode AND m.category = ?"
                      f" WHERE {where} GROUP BY v.idcode")
         fields = ("g.movie_id, COALESCE(NULLIF(m.title, ''), g.movie_title) AS title,"
                   " g.versions, m.image, m.poster_path, m.years, m.doub_score")
-        total = conn.execute(f"SELECT COUNT(*) FROM ({group_sql})", params).fetchone()[0]
+        group_params = [category, *params]
+        total = conn.execute(f"SELECT COUNT(*) FROM ({group_sql})", group_params).fetchone()[0]
         if sort in _SORTS_NEEDING_MOVIES:
             rows = conn.execute(
                 f"""SELECT {fields} FROM ({group_sql}) g
                     LEFT JOIN movies m ON m.idcode = g.movie_id
                     ORDER BY {_GROUP_SORT_EXPR[sort]} DESC, g.last_id DESC
                     LIMIT ? OFFSET ?""",
-                [*params, page_size, (page - 1) * page_size]).fetchall()
+                [*group_params, page_size, (page - 1) * page_size]).fetchall()
         else:
             rows = conn.execute(
                 f"""SELECT {fields} FROM (
@@ -1038,7 +1160,7 @@ def _query_tv_groups(page: int, keyword: str, page_size: int, sort: str,
                         ORDER BY {_GROUP_SORT_EXPR[sort]} DESC, last_id DESC
                         LIMIT ? OFFSET ?) g
                     LEFT JOIN movies m ON m.idcode = g.movie_id""",
-                [*params, page_size, (page - 1) * page_size]).fetchall()
+                [*group_params, page_size, (page - 1) * page_size]).fetchall()
     return rows, total
 
 
@@ -1128,8 +1250,9 @@ def query_groups(page: int = 1, keyword: str = "", category: str = "",
     keyword 除片名/种子名/影片 id 外，还匹配影片的原名、别名、导演、主演。
     返回 (rows, total_groups)。
     """
-    if category == "电视剧":
-        return _query_tv_groups(page, keyword, page_size, sort, filters, person)
+    if category in ("电影", "电视剧"):
+        return _query_detail_groups(category, "1" if category == "电影" else "2",
+                                    page, keyword, page_size, sort, filters, person)
     conds, params = ["movie_id > ''"], []
     if category:
         conds.append("category = ?")
@@ -1235,10 +1358,10 @@ def filter_options(category: str = "") -> dict:
         return hit[1]
 
     counters: dict[str, dict[str, int]] = {key: {} for key, _, _ in FILTER_GROUPS}
-    if category == "电视剧":
+    if category in ("电影", "电视剧"):
         sql = ("SELECT v.category, v.area, v.years, v.definition, v.tags"
-               " FROM movies v WHERE v.video_type = '2'")
-        params: list = []
+               " FROM movies v WHERE v.video_type = ?")
+        params: list = ["1" if category == "电影" else "2"]
     else:
         # 电影仍只统计被种子引用过的影片；电视剧允许无磁力详情参与筛选。
         sql = ("SELECT v.category, v.area, v.years, v.definition, v.tags FROM movies v"

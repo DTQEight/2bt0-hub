@@ -24,7 +24,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from db import forum_norm, forum_stats, forum_upsert, get_setting, set_setting
+from db import (forum_magnet_for_title, forum_norm, forum_stats, forum_upsert,
+                get_setting, refs_for_forum_matching, set_setting, upsert_items)
 
 logger = logging.getLogger("resource-hub.forum")
 
@@ -164,3 +165,35 @@ def ensure_imported(force: bool = False) -> dict:
         except Exception:
             logger.exception("论坛磁力导入异常（继续使用已有数据）")
             return {}
+
+
+def match_movie_refs() -> dict:
+    """把尚未有磁力的电影资源引用匹配到 115 论坛库。"""
+    refs = refs_for_forum_matching()
+    items = []
+    missing = 0
+    for ref in refs:
+        magnet = forum_magnet_for_title(ref["release_title"])
+        if not magnet:
+            missing += 1
+            continue
+        items.append({
+            "magnet": magnet,
+            "title": ref["release_title"],
+            "size": ref["size"],
+            "published_at": ref["published_at"],
+            "category": "电影",
+            "detail_url": ref["detail_url"],
+            "extra": {
+                "movie_id": ref["movie_id"],
+                "movie_title": ref["movie_title"],
+            },
+        })
+    new_count = 0
+    for i in range(0, len(items), 1000):
+        new_count += upsert_items("115transfer", items[i:i + 1000])
+    result = {"refs": len(refs), "matched": len(items), "new": new_count,
+              "missing": missing}
+    logger.info("115 论坛磁力匹配：待匹配 %d，命中 %d，新增 %d，未命中 %d",
+                len(refs), len(items), new_count, missing)
+    return result

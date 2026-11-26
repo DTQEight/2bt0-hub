@@ -43,8 +43,7 @@ const nativeFetch = window.fetch.bind(window);
 
 // 后台管理接口前缀：这些路径只认登录 Cookie（后端 admin_auth.ADMIN_PREFIXES）
 const ADMIN_PREFIXES = ["/api/admin", "/api/sync", "/api/movies", "/api/logs",
-  "/api/schedule", "/api/bt0cookie", "/api/bt0token", "/api/bt0gate",
-  "/api/wecom", "/api/115"];
+  "/api/schedule", "/api/bt0cookie", "/api/wecom", "/api/115"];
 
 function isAdminUrl(url) {
   const path = String(url || "").split("?")[0];
@@ -100,7 +99,7 @@ for (const id of ["tabs", "q", "search-form", "status", "list", "pager",
   "sort-select", "sort-by",
   "movie-head", "sync-view", "sync-grid",
   "schedule-card", "logs-view", "log-box", "log-scroll", "log-refresh",
-  "api-card", "waf-card", "token-card", "gate-card", "wecom-card",
+  "api-card", "waf-card", "wecom-card",
   "sync-badge", "sync-badge-text", "sync-stop", "toast",
   "admin-open", "admin-bar", "admin-user-name", "admin-logout",
   "admin-pwd-toggle", "admin-pwd-form", "admin-pwd-old", "admin-pwd-new",
@@ -241,8 +240,6 @@ function activateTab() {
       loadSchedule();
       loadApiKey();
       loadWafCookie();
-      loadLoginToken();
-      loadGateCard();
       loadWecomCard();
     } else {
       applySearchbar();
@@ -1473,164 +1470,7 @@ async function saveWafCookie() {
   }
 }
 
-// ---- 2bt0 登录 Token（站点 2026-11 起匿名不再给磁力）----
-// 浏览器登录后存在 localStorage 的 token，填进来由后端带着请求站点。
-async function loadLoginToken() {
-  const box = el["token-card"];
-  if (!box) return;
-  let data = {};
-  try {
-    const res = await fetch("/api/bt0token");
-    data = await res.json();
-    if (!res.ok) data = { error: data.detail || `HTTP ${res.status}` };
-  } catch (e) {
-    data = { error: e.message };
-  }
-  const status = data.error
-    ? escapeHtml(data.error)
-    : data.has_token
-      ? `已配置：<code>${escapeHtml(data.token_masked)}</code>` +
-        (data.source ? `（来源：${escapeHtml(data.source)}）` : "")
-      : "未配置（站点现在会拒绝匿名取磁力：请登录并开通 VIP）";
-  box.innerHTML = `<div class="panel api-panel">
-      <h3>2bt0 登录 Token</h3>
-      <p class="api-hint">${status}</p>
-      <div class="api-row">
-        <span class="api-label">Token</span>
-        <input id="token-input" type="password" autocomplete="off"
-               placeholder="粘贴浏览器 localStorage 里的 token" />
-        <button type="button" class="act" id="token-save">保存</button>
-        <button type="button" class="act" id="token-test">测试</button>
-      </div>
-      <p class="api-hint" id="token-test-result"></p>
-      <p class="api-hint">
-        站点 2026-11 起未登录请求一律返回「请登录并开通VIP后查看磁力」。
-        在能看磁力的浏览器里登录 2bt0，按 F12 → Application →
-        Local Storage → https://www.2bt0.com → 复制 <code>token</code> 的值
-        粘贴到上面，保存后立即生效、无需重启。点「测试」会真实取一条磁力验证。
-      </p>
-    </div>`;
-  box.querySelector("#token-save").addEventListener("click", saveLoginToken);
-  box.querySelector("#token-test").addEventListener("click", testLoginToken);
-}
-
-async function saveLoginToken() {
-  const input = el["token-card"].querySelector("#token-input");
-  try {
-    const res = await fetch("/api/bt0token", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: input.value }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-    showToast(data.message || "Token 已保存");
-    loadLoginToken(); // 重渲染显示新掩码
-  } catch (err) {
-    showToast(`保存失败：${err.message}`);
-  }
-}
-
-async function testLoginToken() {
-  const box = el["token-card"];
-  const input = box.querySelector("#token-input");
-  const btn = box.querySelector("#token-test");
-  const out = box.querySelector("#token-test-result");
-  btn.disabled = true;
-  out.textContent = "正在取一条磁力…";
-  try {
-    const res = await fetch("/api/bt0token/test", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: input.value.trim() }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-    out.textContent = data.message || (data.success ? "取磁力正常" : "测试失败");
-    showToast(data.success ? "Token 可用" : "Token 不可用");
-  } catch (err) {
-    out.textContent = `测试失败：${err.message}`;
-    showToast(`测试失败：${err.message}`);
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-// ---- 2bt0 图形验证码（匿名查看磁力满 50 次后过一次；验证对公网 IP 生效）----
-// 站点从 2026-11 起把磁力挪到 recordMagnetView 接口，每条算一次查看额度。
-let _gateKey = "";
-
-async function loadGateCard() {
-  const box = el["gate-card"];
-  if (!box) return;
-  let data = null;
-  let err = "";
-  try {
-    const res = await fetch("/api/bt0gate");
-    data = await res.json();
-    if (!res.ok) err = data.detail || `HTTP ${res.status}`;
-  } catch (e) {
-    err = e.message;
-  }
-  if (err || !data || !data.img) {
-    box.innerHTML = `<div class="panel api-panel">
-        <h3>2bt0 图形验证码</h3>
-        <p class="api-hint">${escapeHtml(err || "取验证码失败")}</p>
-        <button type="button" class="act" id="gate-reload">重新获取</button>
-      </div>`;
-  } else {
-    _gateKey = data.key;
-    box.innerHTML = `<div class="panel api-panel">
-        <h3>2bt0 图形验证码</h3>
-        <p class="api-hint">
-          站点按公网 IP 限制「匿名查看磁力」每 50 次需过一次图形验证码。
-          同步日志出现「需要图形验证码」时，在这里输入图中字符即可继续
-          （验证对当前公网 IP 生效，NAS 和浏览器会一起解锁，无需登录）。
-        </p>
-        <div class="api-row">
-          <img src="${data.img}" alt="验证码" id="gate-img"
-               style="width:300px;height:auto;border-radius:6px;background:#0b0f14" />
-          <input id="gate-code" type="text" autocomplete="off" maxlength="8"
-                 placeholder="${data.length ? `图中 ${data.length} 位字符` : "图中字符"}" />
-          <button type="button" class="act" id="gate-submit">验证</button>
-          <button type="button" class="act" id="gate-reload">换一张</button>
-        </div>
-        <p class="api-hint" id="gate-result"></p>
-      </div>`;
-  }
-  box.querySelector("#gate-reload").addEventListener("click", loadGateCard);
-  const submit = box.querySelector("#gate-submit");
-  if (submit) submit.addEventListener("click", submitGateCode);
-}
-
-async function submitGateCode() {
-  const box = el["gate-card"];
-  const input = box.querySelector("#gate-code");
-  const out = box.querySelector("#gate-result");
-  const code = (input.value || "").trim();
-  if (!code) return;
-  out.textContent = "正在验证…";
-  try {
-    const res = await fetch("/api/bt0gate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key: _gateKey, code }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-    if (!data.success) {
-      out.textContent = data.message || "验证码不正确，已换一张";
-      loadGateCard(); // 换一张新图
-      return;
-    }
-    showToast(data.message || "验证通过");
-    loadGateCard();
-  } catch (err) {
-    out.textContent = `验证失败：${err.message}`;
-  }
-}
-
-// ---- 企业微信：验证码自动推送（撞验证码时推图，企微里回复数字自动续抓）----
+// ---- 企业微信推送配置 ----
 // 配置字段除企业 ID/AgentId/接收人外只回掩码；输入框留空表示保持原值
 async function loadWecomCard() {
   const box = el["wecom-card"];
@@ -1647,12 +1487,10 @@ async function loadWecomCard() {
       </div>`;
     return;
   }
-  const status = d.configured ? "已配置" : "未配置（撞验证码时不会推送）";
-  const pending = d.gate_pending
-    ? `　待验证：第 ${d.gate_page || "?"} 页，可点「推送验证码」重发一张。` : "";
+  const status = d.configured ? "已配置" : "未配置";
   box.innerHTML = `<div class="panel api-panel">
-      <h3>企业微信推送（图形验证码）</h3>
-      <p class="api-hint">${status}${pending}</p>
+      <h3>企业微信推送</h3>
+      <p class="api-hint">${status}</p>
       <div class="api-row">
         <span class="api-label">企业 ID</span>
         <input id="wecom-corpid" autocomplete="off" placeholder="ww 开头"
@@ -1692,21 +1530,17 @@ async function loadWecomCard() {
       <div class="api-row">
         <button type="button" class="act" id="wecom-save">保存</button>
         <button type="button" class="act" id="wecom-test">测试推送</button>
-        <button type="button" class="act" id="wecom-gate">推送验证码</button>
         <button type="button" class="act" id="wecom-copy">复制回调地址</button>
       </div>
       <p class="api-hint" id="wecom-result"></p>
       <p class="api-hint">
         把上面的地址填到企微后台「应用 → 接收消息 → 设置 API 接收」，
-        Token / EncodingAESKey 与这里保持一致（保存时企微会回连校验，服务必须已公网可访问）。
+        回调凭据与这里保持一致（保存时企微会回连校验，服务必须已公网可访问）。
         地址只能是 https 且证书有效，内网 IP 或自建域名企微服务器回连不到。
-        同步撞验证码时会自动推送验证码图片，直接在企微里回复图中字符即可自动验证并从断点续抓；
-        验证码过期会重新推一张，也可随时点「推送验证码」手动重发。
       </p>
     </div>`;
   box.querySelector("#wecom-save").addEventListener("click", saveWecomConfig);
   box.querySelector("#wecom-test").addEventListener("click", testWecom);
-  box.querySelector("#wecom-gate").addEventListener("click", pushWecomGate);
   box.querySelector("#wecom-copy").addEventListener("click", copyWecomCallback);
 }
 
@@ -1770,19 +1604,6 @@ async function testWecom() {
     showToast(data.success ? "测试消息已发送" : "测试发送失败");
   } catch (err) {
     out.textContent = `测试失败：${err.message}`;
-  }
-}
-
-async function pushWecomGate() {
-  const out = el["wecom-card"].querySelector("#wecom-result");
-  out.textContent = "正在获取并推送验证码…";
-  try {
-    const res = await fetch("/api/wecom/gate", { method: "POST" });
-    const data = await res.json();
-    out.textContent = data.message || (data.success ? "验证码已推送" : "推送失败");
-    showToast(data.success ? "验证码已推送到企业微信" : "推送失败");
-  } catch (err) {
-    out.textContent = `推送失败：${err.message}`;
   }
 }
 

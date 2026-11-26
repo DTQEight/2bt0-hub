@@ -5,15 +5,13 @@
 
 - 浏览模式（不输关键词）：GET /prod/api/v1/getTList?sc=<板块>&page=<页码>
     板块：1=电影 2=电视剧（与官网 /tlist/{sc}_{page}.html 一致）
-    返回 zsize 大小、eztime 时间等字段。磁力链接自 2026-11 起改为空占位
-    （zlink=''），要按行 id 再调一次 recordMagnetView 才拿得到真磁力
-    （见 magnet_by_view；该接口按出口 IP 每 50 次要求过一次图形验证码，
-    见 gate_captcha / verify_gate，过验证后同一公网 IP 的所有客户端一起解锁）。
+    只用于发现影片 ID、发布名和详情页，不获取磁力。
 - 搜索模式（输入关键词）：GET /prod/api/v1/getVideoList?sb=<关键词>
     按片名搜索影片库，返回片名/评分/年份/分类，可跳转官网详情页
+- 详情：GET /prod/api/v1/getVideoDetail?id=<idcode>
 
-API 需带固定 app_id/identity 参数（取自站点前端 JS）；2026-11 中旬起拉磁力
-还要求登录态，浏览器 localStorage 里的 token 通过 set_access_token 注入。
+API 需带固定 app_id/identity 参数（取自站点前端 JS）；磁力统一由
+115transfer 论坛库提供。
 """
 
 from __future__ import annotations
@@ -67,36 +65,6 @@ SESSION.mount("https://", requests.adapters.HTTPAdapter(
     pool_connections=8, pool_maxsize=16, max_retries=0))
 
 logger = logging.getLogger("resource-hub.bt0")
-
-
-class ViewGateRequired(SourceError):
-    """匿名查看磁力满 50 次，站点要求先通过图形验证码（对公网 IP 生效）。"""
-
-
-# 过验证码后站点会下发一个临时 access_token（访客令牌），前端拿到后
-# 会带在后续请求上（query 参数 + Authorization 头）。只认「验证过」而不带
-# 这个 token 的话，额度不会恢复——实测验证成功后立刻又被拦就是这个原因。
-_ACCESS_TOKEN = ""
-
-# 登录令牌（浏览器 localStorage 里的 token）。站点 2026-11 中旬起对未登录
-# 请求直接回「请登录并开通VIP后查看磁力」，与匿名额度无关；把浏览器里的
-# 这个 token 填到网页「同步」页即可，请求会带 access_token 参数 + Bearer 头。
-_LOGIN_TOKEN = ""
-
-
-def set_access_token(token: str) -> str:
-    """设置登录令牌；传空字符串即清除。支持直接粘贴 localStorage 的原文
-    （可能带引号）或 `Bearer xxx`。"""
-    global _LOGIN_TOKEN
-    token = (token or "").strip().strip('"').strip("'").strip()
-    if token.lower().startswith("bearer "):
-        token = token[7:].strip()
-    _LOGIN_TOKEN = token
-    return token
-
-
-def get_access_token() -> str:
-    return _LOGIN_TOKEN
 
 
 # 站点对同一 IP 的放行名额是全局共享的（一次挑战、一次放行），并发请求
@@ -205,24 +173,20 @@ def api_get(endpoint: str, params: dict | None = None,
     with _REQ_LOCK:
         while True:
             try:
-                token = _LOGIN_TOKEN or _ACCESS_TOKEN
-                auth = {**HEADERS, "Authorization": f"Bearer {token}"} if token else HEADERS
                 if method == "POST":
                     r = SESSION.post(
                         f"{API}/{endpoint}",
-                        params={**APP_PARAMS, **({"access_token": token} if token else {})},
+                        params={**APP_PARAMS, **(params or {})},
                         json=data or {},
-                        headers={**auth, "Content-Type": "application/json"},
+                        headers={**HEADERS, "Content-Type": "application/json"},
                         timeout=(15, 45),
                         verify=False,
                     )
                 else:
                     r = SESSION.get(
                         f"{API}/{endpoint}",
-                        params={**APP_PARAMS,
-                                **({"access_token": token} if token else {}),
-                                **(params or {})},
-                        headers=auth,
+                        params={**APP_PARAMS, **(params or {})},
+                        headers=HEADERS,
                         timeout=(15, 45),
                         verify=False,  # 该站证书链不完整
                     )
@@ -286,124 +250,19 @@ def movie_ref(row: dict) -> dict:
     }
 
 
-def gate_captcha() -> dict:
-    """取图形验证码（匿名查看磁力满 50 次后站点要求过这道验证）。
-
-    返回 {key, img(data URI), ttl, length}；img 直接给前端 <img src> 用。
-    """
-    d = api_get("getViewGateCaptcha")
-    return {
-        "key": d.get("key") or "",
-        "img": d.get("img") or "",
-        "ttl": d.get("ttl") or 0,
-        "length": d.get("length") or 0,
-    }
-
-
-def verify_gate(key: str, code: str) -> dict:
-    """提交图形验证码。失败抛 SourceError（文案即站点返回的错误）。
-
-    成功时站点会下发 access_token（访客令牌），后续请求必须带上它，额度才
-    真正恢复——只「验证过」而不带 token，站点仍按额度满算，立刻再拦。
-    """
-    global _ACCESS_TOKEN
-    if not key or not code:
-        raise SourceError("验证码 key / code 不能为空")
-    d = api_get("verifyMovieView", method="POST",
-                data={"key": key, "code": (code or "").strip()})
-    token = (d.get("access_token") or "").strip()
-    if token:
-        _ACCESS_TOKEN = token
-        logger.info("2bt0 验证通过，已取得访客令牌（尾号 %s）", token[-8:])
-    else:
-        # 实测验证本身就是主要解锁手段（服务端按 IP 记额度），token 只是顺带；
-        # 没返回也不影响继续同步
-        logger.debug("2bt0 验证接口未返回 access_token，按验证通过继续")
-    return d
-
-
-def magnet_by_view(seed_id: str) -> str:
-    """按种子 id 取磁力（站点前端「磁力」按钮走的就是这个接口）。
-
-    每次调用消耗 1 次匿名查看额度（站点按出口 IP 计 50 次），额度用完后
-    返回 need_view_verify，需先过图形验证码（见 gate_captcha / verify_gate）。
-    验证对同一公网 IP 生效，所以浏览器上过验证后，容器这边也会自动解锁。
-    """
-    d = api_get("recordMagnetView", {"id": seed_id})
-    link = (d.get("zlink") or "").strip()
-    if link.startswith("magnet:"):
-        return link
-    if d.get("need_view_verify") or d.get("view_limit"):
-        raise ViewGateRequired(
-            f"匿名查看磁力已达上限（{d.get('view_limit') or 50} 次），需要输入图形验证码")
-    return ""
-
-
-def test_magnet() -> dict:
-    """用当前令牌真实取一条磁力，给网页「测试」按钮用。
-
-    直接拿电影第 1 页第一条，不消耗额外额度（本来也要抓）。
-    抛 SourceError 时文案即站点返回的拒绝原因（如「请登录并开通VIP」）。
-    """
-    data = api_get("getTList", {"sc": 1, "page": 1})
-    rows = data.get("list") or []
-    if not rows:
-        raise SourceError("列表接口返回空，无法测试磁力")
-    row = rows[0]
-    link = magnet_by_view(str(row.get("id") or ""))
-    if not link:
-        raise SourceError("接口未返回磁力链接（可能仍被站点限制）")
-    return {"id": str(row.get("id") or ""),
-            "title": str(row.get("zname") or row.get("title") or "")[:60],
-            "magnet": link[:48] + "…"}
-
-
 def fetch_list(section: int, page: int) -> list[Item]:
-    """抓取某板块一页种子列表（页可能为空，表示越界或站点数据空洞）。
-
-    该站 API 的 total 字段不可信（恒 400），所以不返回总页数，
-    由同步器按"连续空页"判定板块末尾。
-
-    2026-11 起列表只给 zlink='' 占位，磁力要按行 id 再调一次
-    recordMagnetView 才拿得到；撞上图形验证码时抛 ViewGateRequired，
-    由调用方中断本轮（验证后重跑即可，已入库的不会重复消耗额度）。
-
-    同月起匿名请求一律被拒（「请登录并开通VIP」），电影的磁力改为优先
-    从 115transfer 论坛库按发布名前缀匹配（见 db.forum_magnet_for_title），
-    配了登录 Token 才回退站点接口；电视剧暂不调用磁力接口，只同步列表和详情。
-    """
+    """抓取某板块一页主站资源引用，不获取磁力。"""
     data = api_get("getTList", {"sc": section, "page": page})
     rows = data.get("list") or []
-
-    forum_lookup = None
-    if section == 1:
-        try:
-            from db import forum_magnet_for_title as forum_lookup  # 延迟导入防循环
-        except Exception:  # 库还没建好时按无论坛库处理
-            forum_lookup = None
-
     items: list[Item] = []
     for r in rows:
         film = movie_ref(r)
         raw_title = (r.get("zname") or "").strip()
         title = raw_title or r.get("title") or "（无标题）"
-        magnet = (r.get("zlink") or "").strip()
-        if not magnet.startswith("magnet:"):
-            if forum_lookup and raw_title:
-                magnet = forum_lookup(raw_title)
-            if not magnet and section == 1 and _LOGIN_TOKEN:
-                try:
-                    magnet = magnet_by_view(str(r.get("id") or ""))
-                except ViewGateRequired:
-                    raise
-                except SourceError:
-                    magnet = ""  # 电影：站点拒绝就跳过这条，不影响整页
-        if not magnet and section == 1:
-            continue
         items.append(Item(
             id=str(r.get("id") or ""),
             title=title,
-            magnet=magnet,
+            magnet="",
             size=r.get("zsize") or "",
             published_at=r.get("eztime") or "",
             category=SECTIONS[section],

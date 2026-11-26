@@ -21,6 +21,7 @@ from pathlib import Path
 
 from db import backup_to, get_setting, set_setting
 from sources.bt0 import SECTIONS
+from movies import movie_detail_manager
 from sync import sync_manager
 
 logger = logging.getLogger("resource-hub.scheduler")
@@ -137,41 +138,166 @@ def backup_database() -> None:
             logger.warning("旧备份清理失败：%s", old.name)
 
 
-def run_daily_incremental() -> None:
-    """依次对电影、电视剧执行增量更新（一个跑完再跑下一个）。
+_JOB_LOCK = threading.Lock()
+_JOB_RUNNING = False
 
-    每个板块跑完后，同步器会自动跟进该板块的新增影片详情（海报/评分）。
 
-    这里不再自动备份数据库：每天新增只有几十到几千条、约 1~2 MB，
-    而一份 VACUUM 快照约 640 MB，日备等于拿 640 MB 存 1 MB 的变化，
-    还会让备份目录按 640 MB/天 无上限增长。库里所有内容站点上都在、
-    都能重抓，日常快照防的只是"重抓 3~8 小时"这点代价。需要还原点时
-    手动调用 backup_database()（改动结构或全量重抓之前跑一次）。
-    """
-    logger.info("每日增量更新开始")
-    # 先刷新论坛磁力库（115transfer 每天 04:00 采集完），电影磁力从这里匹配
+def _run_section_job(section: int, mode: str | None = "update",
+                     start_page: int | None = None, workers: int = 4) -> dict:
+    label = SECTIONS[section]
     try:
-        import forum_db
-        info = forum_db.ensure_imported(force=True)
-        if info.get("magnets"):
-            logger.info("论坛磁力库已刷新：%d 条（源库更新至 %s）",
-                        info["magnets"], info.get("source_updated_at") or "?")
-    except Exception:
-        logger.exception("论坛磁力库刷新失败（继续用已有数据）")
-    for section in sorted(SECTIONS):
-        label = SECTIONS[section]
-        if sync_manager.state["running"]:
-            logger.warning("每日增量：已有同步在进行，跳过%s", label)
-            continue
+        sync_manager.start(section, start_page=start_page, workers=workers, mode=mode)
+    except (ValueError, RuntimeError) as exc:
+        return {"section": section, "label": label, "error": str(exc),
+                "refs": 0, "sync_message": str(exc)}
+    while sync_manager.state["running"]:
+        time.sleep(1)
+    sync_state = dict(sync_manager.state)
+    detail_state = {"done": 0, "total": 0, "failed": 0,
+                    "poster_missing": 0, "message": ""}
+    if not sync_manager._stop.is_set():
         try:
-            sync_manager.start(section, mode="update")
+            movie_detail_manager.start(section)
         except (ValueError, RuntimeError) as exc:
-            logger.warning("每日增量：%s 跳过（%s）", label, exc)
-            continue
-        while sync_manager.state["running"]:
-            time.sleep(2)
-        logger.info("每日增量：%s 结束（%s）", label, sync_manager.state["message"])
-    logger.info("每日增量更新结束")
+            logger.info("%s 详情：%s", label, exc)
+        else:
+            while movie_detail_manager.state["running"]:
+                time.sleep(1)
+            detail_state = dict(movie_detail_manager.state)
+    forum_result = {}
+    if section == 1:
+        try:
+            import forum_db
+            forum_result = forum_db.match_movie_refs()
+        except Exception:
+            logger.exception("115 论坛磁力匹配失败")
+            forum_result = {"error": "匹配失败"}
+    return {
+        "section": section,
+        "label": label,
+        "refs": sync_state.get("new_refs", 0),
+        "new_details": sync_state.get("new_details", 0),
+        "sync_message": sync_state.get("message", ""),
+        "detail": detail_state,
+        "forum": forum_result,
+    }
+
+
+def _send_summary(results: list[dict], forum_info: dict, started: float) -> None:
+    try:
+        import wecom
+        if not wecom.is_configured():
+            return
+        lines = ["【2bt0 更新汇总】"]
+        has_error = any(r.get("error") for r in results)
+        for result in results:
+            detail = result.get("detail") or {}
+            lines.append(
+                f"{result['label']}：新增资源 {result.get('refs', 0)}，"
+                f"详情 {detail.get('done', 0)}/{detail.get('total', 0)}，"
+                f"失败 {detail.get('failed', 0)}，海报缺失 {detail.get('poster_missing', 0)}")
+            if result["section"] == 1:
+                forum = result.get("forum") or {}
+                if forum.get("error"):
+                    lines.append(f"  115磁力：{forum['error']}")
+                else:
+                    lines.append(
+                        f"  115磁力：命中 {forum.get('matched', 0)}，"
+                        f"新增 {forum.get('new', 0)}，未匹配 {forum.get('missing', 0)}")
+            else:
+                lines.append("  115磁力：0（暂无电视剧来源）")
+            message = result.get("sync_message") or result.get("error") or ""
+            if message and any(word in message for word in ("失败", "终止", "停止")):
+                has_error = True
+                lines.append(f"  说明：{message}")
+        if forum_info:
+            source = forum_info.get("source_updated_at") or "?"
+            lines.append(f"论坛库：导入 {forum_info.get('magnets', 0)}，源更新 {source}")
+        secs = int(time.monotonic() - started)
+        dur = f"{secs // 60} 分 {secs % 60} 秒" if secs >= 60 else f"{secs} 秒"
+        lines.append(f"耗时：{dur}")
+        lines.append("状态：" + ("部分异常" if has_error else "完成"))
+        wecom.send_text("\n".join(lines))
+    except Exception:
+        logger.exception("企微汇总推送失败（不影响任务）")
+
+
+def _begin_job() -> bool:
+    global _JOB_RUNNING
+    with _JOB_LOCK:
+        if _JOB_RUNNING:
+            return False
+        _JOB_RUNNING = True
+        return True
+
+
+def _end_job() -> None:
+    global _JOB_RUNNING
+    with _JOB_LOCK:
+        _JOB_RUNNING = False
+
+
+def _manual_job(section: int, mode: str | None, start_page: int | None,
+                workers: int) -> None:
+    started = time.monotonic()
+    try:
+        result = _run_section_job(section, mode, start_page, workers)
+        _send_summary([result], {}, started)
+    finally:
+        _end_job()
+
+
+def start_sync_job(section: int, mode: str | None = None,
+                   start_page: int | None = None, workers: int = 4) -> None:
+    if section not in SECTIONS:
+        raise ValueError(f"无效板块 {section}，仅支持: {SECTIONS}")
+    if not _begin_job():
+        raise RuntimeError("已有同步任务在进行")
+    threading.Thread(target=_manual_job,
+                     args=(section, mode, start_page, workers),
+                     name="sync-job", daemon=True).start()
+
+
+def run_sync_job(section: int, mode: str | None = None,
+                 start_page: int | None = None, workers: int = 4) -> dict:
+    if not _begin_job():
+        raise RuntimeError("已有同步任务在进行")
+    try:
+        return _run_section_job(section, mode, start_page, workers)
+    finally:
+        _end_job()
+
+
+def notify_sync_summary(results: list[dict], started: float,
+                        forum_info: dict | None = None) -> None:
+    _send_summary(results, forum_info or {}, started)
+
+
+def run_daily_incremental() -> None:
+    """刷新论坛库，串行同步电影/电视剧详情，最后发送一条汇总。"""
+    if not _begin_job():
+        logger.warning("每日增量：已有任务在进行，跳过")
+        return
+    started = time.monotonic()
+    results = []
+    forum_info = {}
+    try:
+        logger.info("每日增量更新开始")
+        try:
+            import forum_db
+            forum_info = forum_db.ensure_imported(force=True)
+            if forum_info.get("magnets"):
+                logger.info("论坛磁力库已刷新：%d 条（源库更新至 %s）",
+                            forum_info["magnets"],
+                            forum_info.get("source_updated_at") or "?")
+        except Exception:
+            logger.exception("论坛磁力库刷新失败（继续使用已有数据）")
+        for section in sorted(SECTIONS):
+            results.append(_run_section_job(section, mode="update"))
+        _send_summary(results, forum_info, started)
+        logger.info("每日增量更新结束")
+    finally:
+        _end_job()
 
 
 def _loop() -> None:

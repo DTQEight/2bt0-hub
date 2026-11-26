@@ -30,11 +30,11 @@ from db import (filter_options, get_movie, get_setting, get_sync_done,
 import quality
 from movies import movie_detail_manager
 from posters import migrate_to_shards, resolve as resolve_poster
-from scheduler import get_schedule, next_run_at, set_schedule, start_scheduler
+from scheduler import (get_schedule, next_run_at, notify_sync_summary,
+                       run_sync_job, set_schedule, start_scheduler,
+                       start_sync_job)
 from sources import SourceError, get_source
-from sources.bt0 import (SECTIONS, gate_captcha, get_access_token, get_cookie,
-                         set_access_token, set_cookie, test_connection,
-                         test_magnet, verify_gate)
+from sources.bt0 import SECTIONS, get_cookie, set_cookie, test_connection
 from sync import sync_manager
 import cloud115
 import transfer_history
@@ -91,16 +91,19 @@ def _auto_resume() -> None:
         if sync_manager._stop.is_set():  # 上一个板块是被手动停掉的
             logger.info("自动续抓已手动停止，剩余板块不再自动启动")
             break
+        started = time.monotonic()
         try:
-            sync_manager.start(sec, start_page=pending[sec] + 1, mode="resume")
+            result = run_sync_job(sec, mode="resume", start_page=pending[sec] + 1)
             logger.info("检测到未完成断点，自动续抓：%s（板块 %d）从第 %d 页",
                         SECTIONS[sec], sec, pending[sec] + 1)
+            notify_sync_summary([result], started)
         except Exception:
             logger.exception("自动续抓启动失败（板块 %d），可稍后手动点击同步按钮", sec)
             continue
-        while sync_manager.state["running"]:
-            time.sleep(2)
 
+
+# WAF Cookie：网页「同步」页保存过的值优先，未设置时回落到环境变量 BT0_COOKIE
+set_cookie(get_setting("bt0.cookie", ""))
 
 # 容器启动时若存在未完成的同步断点，后台线程自动续抓（重建容器也不丢进度）
 if get_sync_progress("bt0"):
@@ -111,11 +114,6 @@ if get_sync_progress("bt0"):
 threading.Thread(target=migrate_to_shards, name="poster-migrate", daemon=True).start()
 
 start_scheduler()  # 每日定时增量更新（电影 + 电视剧）
-# WAF Cookie：网页「同步」页保存过的值优先，未设置时回落到环境变量 BT0_COOKIE
-set_cookie(get_setting("bt0.cookie", ""))
-# 登录令牌：站点 2026-11 起对未登录请求拒绝给磁力，网页填过就带上
-set_access_token(get_setting("bt0.token", ""))
-
 app = FastAPI(title="2bt0 资源库", docs_url="/api/docs", openapi_url="/api/openapi.json")
 
 
@@ -258,7 +256,7 @@ async def sync_start(body: dict) -> dict:
         workers = max(1, min(8, int(body.get("workers") or 4)))
         start_page = int(body["start_page"]) if body.get("start_page") else None
         mode = body.get("mode")
-        sync_manager.start(section, start_page=start_page, workers=workers, mode=mode)
+        start_sync_job(section, mode=mode, start_page=start_page, workers=workers)
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -618,119 +616,7 @@ async def bt0_cookie_renew() -> dict:
     }
 
 
-@app.get("/api/bt0token")
-async def bt0_token_view() -> dict:
-    """当前登录令牌状态（只回掩码）。站点 2026-11 起匿名拉磁力会被拒。"""
-    token = get_access_token()
-    return {"has_token": bool(token),
-            "token_masked": _mask_cookie(token) if token else "",
-            "source": "网页设置" if get_setting("bt0.token", "") else ""}
-
-
-@app.post("/api/bt0token")
-async def bt0_token_set(body: dict) -> dict:
-    """保存登录令牌（浏览器 localStorage 里的 token），立即生效、无需重启。"""
-    token = (body.get("token") or "").strip()
-    if not token:
-        raise HTTPException(status_code=400, detail="Token 不能为空")
-    set_setting("bt0.token", token)
-    saved = set_access_token(token)
-    logger.info("2bt0 登录 Token 已更新（%s）", _mask_cookie(saved))
-    return {"success": True, "message": "登录 Token 已保存并立即生效"}
-
-
-@app.post("/api/bt0token/test")
-async def bt0_token_test(body: dict) -> dict:
-    """用当前（或传入的）令牌真实取一条磁力，确认站点认可登录态。
-
-    传 token 时只用于本次测试，测完还原，不会覆盖已保存的值。
-    """
-    prev = get_access_token()
-    token = (body.get("token") or "").strip()
-    if token:
-        set_access_token(token)
-    try:
-        info = await asyncio.to_thread(test_magnet)
-    except SourceError as exc:
-        return {"success": False, "message": str(exc)}
-    except Exception as exc:  # 网络/解析异常也要给前端可读结果
-        return {"success": False, "message": f"测试失败: {exc}"}
-    finally:
-        if token:
-            set_access_token(prev)
-    return {"success": True, **info,
-            "message": f"取到磁力：{info['title']}"}
-
-
-@app.get("/api/bt0gate")
-async def bt0_gate_captcha() -> dict:
-    """取一张图形验证码（匿名查看磁力满 50 次后站点要求过验证）。
-
-    验证结果对出口公网 IP 生效，所以在这里过一次，容器（NAS）和浏览器
-    都会一起解锁；不必登录、也不需要 VIP。
-    """
-    try:
-        return await asyncio.to_thread(gate_captcha)
-    except SourceError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-
-@app.post("/api/bt0gate")
-async def bt0_gate_verify(body: dict) -> dict:
-    """提交图形验证码。body: {key, code}；成功后同步额度恢复 50 次。"""
-    key = (body.get("key") or "").strip()
-    code = (body.get("code") or "").strip()
-    try:
-        await asyncio.to_thread(verify_gate, key, code)
-    except SourceError as exc:
-        return {"success": False, "message": str(exc)}
-    except Exception as exc:
-        return {"success": False, "message": f"验证失败: {exc}"}
-    logger.info("2bt0 图形验证码已通过（匿名查看额度已恢复）")
-    sync_manager.state["gate_key"] = ""
-    return _resume_after_gate()
-
-
-def _resume_after_gate() -> dict:
-    """验证通过后：若同步正卡在验证码上，自动从那一页续抓。
-
-    网页输入与企业微信回复共用这一条路径。手动推送验证码（同步并未卡住）
-    没有 gate_page，此时按增量更新从第 1 页起跑，避免验证完还要手动点同步。
-    """
-    st = sync_manager.state
-    gp = st.get("gate_page")  # 必须在 start() 之前取：start 会把 gate_page 重置为 None
-    if st.get("needs_verify") and not st.get("running"):
-        # 全量/续抓卡在验证码上时不能强制 update（该板块可能还没完成全量），
-        # 交给 start() 按断点自动选 full / resume
-        resume_mode = "update" if st.get("mode") == "update" else None
-        try:
-            sync_manager.start(st.get("section") or 1, mode=resume_mode, start_page=gp)
-            return {"success": True,
-                    "message": f"验证通过，已从第 {gp or 1} 页继续同步"}
-        except (ValueError, RuntimeError) as exc:
-            logger.info("验证后自动续抓未启动：%s", exc)
-
-    sec = st.get("manual_gate_section")
-    if sec and not st.get("running"):
-        st["manual_gate_section"] = None
-        try:
-            sync_manager.start(int(sec), mode="update", start_page=1)
-            return {"success": True,
-                    "message": f"验证通过，已开始{SECTIONS.get(int(sec), '')}增量更新"}
-        except ValueError:
-            # 该板块还没完成全量，退回自动模式（有断点续抓 / 否则全量）
-            try:
-                sync_manager.start(int(sec))
-                return {"success": True,
-                        "message": f"验证通过，已开始{SECTIONS.get(int(sec), '')}同步"}
-            except (ValueError, RuntimeError) as exc:
-                return {"success": True, "message": f"验证通过，但自动同步未启动：{exc}"}
-        except RuntimeError:
-            return {"success": True, "message": "验证通过，同步已在进行中"}
-    return {"success": True, "message": "验证通过，可以继续同步了"}
-
-
-# ---- 企业微信：配置 / 测试 / 验证码推送 / 回调 ----
+# ---- 企业微信：配置 / 测试 / 回调 ----
 
 def _mask_secret(value: str) -> str:
     if not value:
@@ -767,7 +653,6 @@ def _normalize_callback_url(raw: str) -> str:
 async def wecom_config_view() -> dict:
     """企业微信配置（secret 类字段只回掩码，不回明文）"""
     cfg = wecom.load_config()
-    st = sync_manager.state
     return {
         "corpid": cfg["corpid"],
         "agentid": cfg["agentid"],
@@ -780,8 +665,6 @@ async def wecom_config_view() -> dict:
         "aeskey_masked": _mask_secret(cfg["aeskey"]),
         "callback_url": cfg["callback_url"],
         "configured": wecom.is_configured(cfg),
-        "gate_pending": bool(st.get("gate_key")),
-        "gate_page": st.get("gate_page"),
     }
 
 
@@ -809,28 +692,6 @@ async def wecom_test() -> dict:
 async def wecom_menu() -> dict:
     """安装默认自定义菜单（同步 / 状态 / 帮助）"""
     ok, msg = await asyncio.to_thread(wecom.create_menu)
-    return {"success": ok, "message": msg}
-
-
-@app.post("/api/wecom/gate")
-async def wecom_push_gate() -> dict:
-    """手动把当前图形验证码推送到企业微信（验证码过期时可重新推一张）"""
-    if not wecom.is_configured():
-        return {"success": False, "message": "请先配置企业微信"}
-    try:
-        cap = await asyncio.to_thread(gate_captcha)
-    except Exception as exc:
-        return {"success": False, "message": f"获取验证码失败: {exc}"}
-    key = cap.get("key") or ""
-    if not key:
-        return {"success": False, "message": "站点未返回验证码"}
-    st = sync_manager.state
-    st["gate_key"] = key
-    # 记住板块：手动推送的验证码通过后自动起一次增量更新（没有真实断点页）
-    st["manual_gate_section"] = st.get("section") or 1
-    ok, msg = await asyncio.to_thread(
-        wecom.notify_captcha, SECTIONS.get(st.get("section"), ""),
-        st.get("gate_page") or st.get("page") or 1, cap)
     return {"success": ok, "message": msg}
 
 
@@ -869,11 +730,7 @@ async def wecom_callback_verify(request: Request) -> PlainTextResponse:
 
 @app.post("/wechat/callback")
 async def wecom_callback_message(request: Request) -> PlainTextResponse:
-    """接收企业微信消息：回复的数字即图形验证码，校验通过后自动续抓。
-
-    校验要访问 2bt0，可能超过企微的 5 秒回调超时，所以先回「收到」，
-    结果再用应用消息推回给发送人。
-    """
+    """接收企业微信搜索与菜单消息。"""
     cfg = wecom.load_config()
     crypto, err = _wecom_crypto(cfg)
     if not crypto:
@@ -914,56 +771,19 @@ async def wecom_callback_message(request: Request) -> PlainTextResponse:
         threading.Thread(target=_handle_menu_event, args=(key, user),
                          name="wecom-menu", daemon=True).start()
         reply = "收到，正在处理…"
-    elif msg.get("MsgType") == "text" and re.fullmatch(r"[A-Za-z0-9]{4,6}", content):
-        threading.Thread(target=_handle_gate_code, args=(content, user),
-                         name="wecom-gate-code", daemon=True).start()
-        reply = f"收到验证码 {content}，正在校验…"
     else:
-        reply = ("直接回复图中验证码字符（字母/数字，4-6 位）；\n"
-                 "要搜片请发：搜 片名")
+        reply = "要搜片请发：搜 片名"
     return PlainTextResponse(
         wecom.build_reply_xml(user, corp, reply, crypto),
         media_type="application/xml")
-
-
-def _handle_gate_code(code: str, to_user: str) -> None:
-    """后台校验企业微信回复的验证码：成功续抓，失败换一张重新推送。"""
-    st = sync_manager.state
-    key = st.get("gate_key") or ""
-    if not key:
-        wecom.send_text("当前没有等待验证的图形验证码。可在网页「同步」页手动获取，"
-                        "或等下次同步撞上验证码时自动推送。", to_user)
-        return
-    try:
-        verify_gate(key, code)
-    except Exception as exc:
-        logger.warning("企业微信回复的验证码 %s 未通过：%s", code, exc)
-        wecom.send_text(f"验证码 {code} 未通过：{exc}\n已换一张，请回复新图中的字符。",
-                        to_user)
-        try:
-            cap = gate_captcha()
-            st["gate_key"] = cap.get("key") or ""
-            if cap.get("key"):
-                wecom.notify_captcha(SECTIONS.get(st.get("section"), ""),
-                                     st.get("gate_page") or st.get("page") or 1,
-                                     cap, to_user=to_user)
-        except Exception:
-            logger.exception("重新推送验证码失败")
-        return
-
-    logger.info("企业微信回复的验证码已通过（发送人 %s）", to_user or "-")
-    st["gate_key"] = ""
-    result = _resume_after_gate()
-    wecom.send_text(f"2bt0 验证通过：{result['message']}", to_user)
 
 
 _MENU_HELP = (
     "【2bt0 使用说明】\n"
     "· 搜片：直接发「搜 片名」，如：搜 沙丘（回复数字翻页，0 结束）\n"
     "· 菜单「同步」：电影/电视剧增量更新、停止同步\n"
-    "· 菜单「状态」：同步进度、库存统计、重新推送验证码\n"
-    "· 同步撞到图形验证码时自动推送 captcha.gif，直接回复图中字符即可\n"
-    "· 验证通过后会自动从断点继续同步"
+    "· 菜单「状态」：同步进度、库存统计\n"
+    "· 每次任务结束后自动推送一条更新汇总"
 )
 
 
@@ -1005,7 +825,7 @@ def _start_update(section: int, to_user: str) -> None:
                         to_user)
         return
     try:
-        sync_manager.start(section, mode="update")
+        start_sync_job(section, mode="update")
     except RuntimeError:
         wecom.send_text("同步已在进行中。", to_user)
         return
@@ -1086,7 +906,6 @@ def _handle_search_text(content: str, to_user: str) -> str | None:
 
 def _handle_menu_event(key: str, to_user: str) -> None:
     """处理企微自定义菜单点击（type=click 的 EventKey）"""
-    st = sync_manager.state
     try:
         if key == "sync_update_1":
             _start_update(1, to_user)
@@ -1099,19 +918,6 @@ def _handle_menu_event(key: str, to_user: str) -> None:
             wecom.send_text(_status_text(), to_user)
         elif key == "stats":
             wecom.send_text(_stats_text(), to_user)
-        elif key == "captcha":
-            cap = gate_captcha()
-            if not (cap.get("key") or ""):
-                wecom.send_text("站点未返回验证码，请稍后再试。", to_user)
-                return
-            st["gate_key"] = cap["key"]
-            st["manual_gate_section"] = st.get("section") or 1
-            ok, msg = wecom.notify_captcha(
-                SECTIONS.get(st.get("section"), ""),
-                st.get("gate_page") or st.get("page") or 1,
-                cap, to_user=to_user)
-            if not ok:
-                wecom.send_text(f"验证码推送失败：{msg}", to_user)
         elif key == "search_hint":
             wecom.send_text("直接发送：搜 片名\n例如：搜 沙丘\n"
                             "每页 4 条，回复数字翻页，0 结束", to_user)

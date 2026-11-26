@@ -9,8 +9,7 @@
     wecom.touser      默认接收人（默认 @all，多个用 | 分隔）
     wecom.callback_url 公网回调地址（仅用于页面展示/复制，服务端不依赖它）
 
-用途：2bt0 同步撞图形验证码时，把验证码图片推到企业微信；人工在企微里
-直接回复数字，/wechat/callback 收到消息后校验并自动续抓（见 main.py）。
+用途：同步结果汇总、搜索与菜单消息推送。
 """
 
 from __future__ import annotations
@@ -144,111 +143,6 @@ def send_text(content: str, to_user: str = "") -> tuple[bool, str]:
     }, cfg)
 
 
-_MIME_EXT = {
-    "image/png": ("captcha.png", "image/png"),
-    "image/jpeg": ("captcha.jpg", "image/jpeg"),
-    "image/webp": ("captcha.webp", "image/webp"),
-    "image/avif": ("captcha.avif", "image/avif"),
-}
-
-
-def _upload(media: bytes, filename: str, mime: str,
-            kind: str) -> tuple[str, str]:
-    """上传临时素材，返回 (media_id, 错误文案)"""
-    token, err = get_access_token()
-    if not token:
-        return "", err
-    try:
-        data = requests.post(
-            f"{API}/media/upload",
-            params={"access_token": token, "type": kind},
-            files={"media": (filename, media, mime)},
-            timeout=20).json()
-    except Exception as exc:
-        return "", f"上传素材失败: {exc}"
-    if data.get("errcode", 0) != 0 or not data.get("media_id"):
-        return "", data.get("errmsg") or "上传素材失败"
-    return data["media_id"], ""
-
-
-def send_image(image: bytes, to_user: str = "",
-               filename: str = "captcha.png",
-               mime: str = "image/png") -> tuple[bool, str]:
-    """以图片消息发送（会被企微按静态图处理，动图请用 send_file）。"""
-    cfg = load_config()
-    if not is_configured(cfg):
-        return False, "未配置企业微信"
-    media_id, err = _upload(image, filename, mime, "image")
-    if not media_id:
-        return False, err
-    to = (to_user or cfg["touser"] or "@all").strip()
-    return _send(lambda aid: {
-        "touser": to, "msgtype": "image", "agentid": aid,
-        "image": {"media_id": media_id},
-    }, cfg)
-
-
-def send_file(content: bytes, filename: str, to_user: str = "",
-              mime: str = "application/octet-stream") -> tuple[bool, str]:
-    """按原文件发送（企业微信图片消息会把 GIF 压成静态首帧，动图走这里）。"""
-    cfg = load_config()
-    if not is_configured(cfg):
-        return False, "未配置企业微信"
-    media_id, err = _upload(content, filename, mime, "file")
-    if not media_id:
-        return False, err
-    to = (to_user or cfg["touser"] or "@all").strip()
-    return _send(lambda aid: {
-        "touser": to, "msgtype": "file", "agentid": aid,
-        "file": {"media_id": media_id},
-    }, cfg)
-
-
-def notify_captcha(section_label: str, page: int, captcha: dict,
-                   to_user: str = "") -> tuple[bool, str]:
-    """把图形验证码推到企业微信。
-
-    站点验证码是 GIF 动图（字符逐帧出现），走图片消息只会显示静态首帧，
-    导致人工无法识别，所以 GIF 原样作为文件发送，其它格式仍用图片消息。
-    """
-    if not is_configured():
-        return False, "未配置企业微信"
-
-    img = captcha.get("img") or ""
-    if not img.startswith("data:") or "," not in img:
-        return False, "验证码图片为空"
-    header, encoded = img.split(",", 1)
-    mime = header[5:header.index(";")] if header.startswith("data:") and ";" in header \
-        else "image/png"
-    try:
-        raw = base64.b64decode(encoded)
-    except Exception as exc:
-        return False, f"验证码图片解码失败: {exc}"
-
-    length = captcha.get("length") or 0
-    hint = f"（{length} 位字符）" if length else ""
-    is_gif = mime == "image/gif"
-    view_hint = ("验证码是 GIF 动图，已按原文件发送（captcha.gif），"
-                 "请点开文件看完整动画后再回复。"
-                 if is_gif else "请查看下方图片后回复验证码。")
-    text = (f"【2bt0 同步】{section_label or '同步'}第 {page} 页匿名查看额度已用完。\n"
-            f"{view_hint}\n"
-            f"直接回复图中字符{hint}即可，服务端会自动验证并继续同步。\n"
-            "验证码有效期很短，过期会自动换一张重新推送。")
-    ok_text, msg_text = send_text(text, to_user=to_user)
-    if not ok_text:
-        logger.warning("企业微信验证码说明发送失败：%s", msg_text)
-
-    if is_gif:
-        ok_media, msg_media = send_file(raw, "captcha.gif", to_user, mime="image/gif")
-    else:
-        filename, send_mime = _MIME_EXT.get(mime, ("captcha.png", "image/png"))
-        ok_media, msg_media = send_image(raw, to_user, filename=filename, mime=send_mime)
-    if not ok_media:
-        return False, msg_media
-    return True, "验证码已推送到企业微信（原文件）" if is_gif else "验证码已推送到企业微信"
-
-
 # ---- 自定义菜单 ----
 
 # 一级菜单最多 3 个、标题不超过 16 字节（中文约 5 字），所以用「同步/状态/帮助」
@@ -262,7 +156,6 @@ DEFAULT_MENU = {
         {"name": "状态", "sub_button": [
             {"type": "click", "name": "同步状态", "key": "sync_status"},
             {"type": "click", "name": "库存统计", "key": "stats"},
-            {"type": "click", "name": "推送验证码", "key": "captcha"},
         ]},
         {"name": "帮助", "sub_button": [
             {"type": "click", "name": "搜索片名", "key": "search_hint"},
