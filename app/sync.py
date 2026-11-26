@@ -351,7 +351,7 @@ class SyncManager:
             set_sync_progress("bt0", sc, page)
         if page % 10 == 0 or len(rows) < 20 or mode == "update":
             logger.info("%s 第 %d 页完成，本次已抓 %d 条，新增引用 %d，新登记详情 %d",
-                        label, page, self.state["fetched"], len(rows), new_refs, detail_new)
+                        label, page, self.state["fetched"], new_refs, detail_new)
         return new_refs, detail_new
 
 
