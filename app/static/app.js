@@ -218,7 +218,6 @@ function activateTab() {
   el["logs-view"].hidden = needLogin || tab !== "logs";
   el["cloud115-view"].hidden = needLogin || tab !== "cloud115";
   el.q.value = state.q; // 搜索框内容跟随视图状态（后退恢复时也要回填）
-  applyCatFilter();
   if (needLogin) {
     stopSyncPolling();
     stopLogPolling();
@@ -226,6 +225,7 @@ function activateTab() {
     renderAdminLogin("");
     return;
   }
+  applyCatFilter();
   if (tab === "logs") {
     stopSyncPolling();
     startLogPolling();
